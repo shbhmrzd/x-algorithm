@@ -1,0 +1,172 @@
+// Parallel implementation of PostStore using rayon
+// This is the optimized version
+
+use crate::types::{LightPost, TinyPost};
+use dashmap::DashMap;
+use rayon::prelude::*;
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// Configuration constants
+const MAX_TINY_POSTS_PER_USER_SCAN: usize = 100;
+const MAX_ORIGINAL_POSTS_PER_AUTHOR: usize = 50;
+const MAX_REPLY_POSTS_PER_AUTHOR: usize = 50;
+
+/// Parallel implementation of PostStore
+#[derive(Clone)]
+pub struct PostStoreParallel {
+    posts: Arc<DashMap<i64, LightPost>>,
+    original_posts_by_user: Arc<DashMap<i64, VecDeque<TinyPost>>>,
+    secondary_posts_by_user: Arc<DashMap<i64, VecDeque<TinyPost>>>,
+    request_timeout: Duration,
+}
+
+impl PostStoreParallel {
+    pub fn new(request_timeout_ms: u64) -> Self {
+        // Use 512 shards to minimize lock contention across threads
+        // This is significantly higher than typical thread count (8-16)
+        // and reduces the chance of two threads waiting for the same shard
+        PostStoreParallel {
+            posts: Arc::new(DashMap::with_shard_amount(512)),
+            original_posts_by_user: Arc::new(DashMap::with_shard_amount(512)),
+            secondary_posts_by_user: Arc::new(DashMap::with_shard_amount(512)),
+            request_timeout: Duration::from_millis(request_timeout_ms),
+        }
+    }
+
+    pub fn insert_posts(&self, posts: Vec<LightPost>) {
+        for post in posts {
+            let post_id = post.post_id;
+            let author_id = post.author_id;
+            let created_at = post.created_at;
+            let is_original = !post.is_reply && !post.is_retweet;
+
+            let old = self.posts.insert(post_id, post);
+            if old.is_some() {
+                continue;
+            }
+
+            let tiny_post = TinyPost::new(post_id, created_at);
+
+            if is_original {
+                let mut user_posts_entry = self.original_posts_by_user.entry(author_id).or_default();
+                user_posts_entry.push_back(tiny_post);
+            } else {
+                let mut user_posts_entry = self.secondary_posts_by_user.entry(author_id).or_default();
+                user_posts_entry.push_back(tiny_post);
+            }
+        }
+    }
+
+    pub fn get_all_posts_by_users(
+        &self,
+        user_ids: &[i64],
+        exclude_tweet_ids: &HashSet<i64>,
+        start_time: Instant,
+        request_user_id: i64,
+    ) -> Vec<LightPost> {
+        let following_users_set: HashSet<i64> = user_ids.iter().copied().collect();
+
+        let mut all_posts = self.get_posts_from_map_parallel(
+            &self.original_posts_by_user,
+            user_ids,
+            MAX_ORIGINAL_POSTS_PER_AUTHOR,
+            exclude_tweet_ids,
+            &HashSet::new(),
+            start_time,
+            request_user_id,
+        );
+
+        let secondary_posts = self.get_posts_from_map_parallel(
+            &self.secondary_posts_by_user,
+            user_ids,
+            MAX_REPLY_POSTS_PER_AUTHOR,
+            exclude_tweet_ids,
+            &following_users_set,
+            start_time,
+            request_user_id,
+        );
+
+        all_posts.extend(secondary_posts);
+        all_posts
+    }
+
+    /// THE KEY OPTIMIZATION: Parallel iteration using rayon
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_posts_from_map_parallel(
+        &self,
+        posts_map: &Arc<DashMap<i64, VecDeque<TinyPost>>>,
+        user_ids: &[i64],
+        max_per_user: usize,
+        exclude_tweet_ids: &HashSet<i64>,
+        following_users: &HashSet<i64>,
+        start_time: Instant,
+        request_user_id: i64,
+    ) -> Vec<LightPost> {
+        // PARALLEL PROCESSING: Use rayon's par_iter to process users in parallel
+        user_ids
+            .par_iter()
+            .flat_map(|user_id| {
+                // Timeout check (each thread checks independently)
+                if !self.request_timeout.is_zero() && start_time.elapsed() >= self.request_timeout {
+                    return Vec::new();
+                }
+
+                let Some(user_posts_ref) = posts_map.get(user_id) else {
+                    return Vec::new();
+                };
+                
+                let user_posts = user_posts_ref.value();
+
+                let tiny_posts_iter = user_posts
+                    .iter()
+                    .rev()
+                    .filter(|post| !exclude_tweet_ids.contains(&post.post_id))
+                    .take(MAX_TINY_POSTS_PER_USER_SCAN);
+
+                let light_post_iter = tiny_posts_iter
+                    .filter_map(|tiny_post| self.posts.get(&tiny_post.post_id).map(|r| *r.value()));
+
+                let light_post_iter = light_post_iter
+                    .filter(|post| !(post.is_retweet && post.source_user_id == Some(request_user_id)));
+
+                let filtered_post_iter = light_post_iter.filter(|post| {
+                    if following_users.is_empty() {
+                        return true;
+                    }
+                    post.in_reply_to_post_id.is_none_or(|reply_to_post_id| {
+                        if let Some(replied_to_post) = self.posts.get(&reply_to_post_id) {
+                            if !replied_to_post.is_retweet && !replied_to_post.is_reply {
+                                return true;
+                            }
+
+                            return post.conversation_id.is_some_and(|convo_id| {
+                                let reply_to_reply_to_original =
+                                    replied_to_post.in_reply_to_post_id == Some(convo_id);
+                                let reply_to_followed_user = post
+                                    .in_reply_to_user_id
+                                    .map(|uid| following_users.contains(&uid))
+                                    .unwrap_or(false);
+
+                                reply_to_reply_to_original && reply_to_followed_user
+                            });
+                        }
+                        false
+                    })
+                });
+
+                // Collect per-user results into a small Vec
+                // flat_map will flatten all these small Vecs efficiently
+                // This is better than collecting in filter_map as it avoids Option overhead
+                filtered_post_iter.take(max_per_user).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
+impl Default for PostStoreParallel {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
